@@ -6,8 +6,8 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Snapshot } from './google.js';
-import { bar, bold, cyan, dim, green, red, yellow } from './render.js';
+import type { ModelQuota, Snapshot } from './google.js';
+import { bar, bold, cyan, dim, green, humanDuration, red, yellow } from './render.js';
 import { loadIndex, vaultDir } from './vault.js';
 
 export interface UsageCacheFile {
@@ -100,85 +100,93 @@ export interface PlanStatistics {
   bestProfileForUse?: { email: string; avgQuotaPercentage: number };
 }
 
+export interface AgentPool {
+  name: string;
+  /** Lowest live bucket (weekly or 5h), already folded in by parseSnapshot. */
+  fraction: number;
+  /** Window of the bucket that binds, e.g. "weekly" or "5h". */
+  window?: string;
+  timeUntilResetMs?: number;
+}
+
 export interface HealthiestProfileResult {
   email: string;
   avgQuotaPercentage: number;
   exhaustedCount: number;
   totalModels: number;
-  score: number;
-  geminiAvgQuotaPercentage?: number;
-  claudeAvgQuotaPercentage?: number;
+  /** Pool agy's default agent model draws from; undefined when the snapshot has none. */
+  agentPool?: AgentPool;
+  /** Average remaining across models outside the agent pool (e.g. Gemini). */
+  otherFraction: number;
 }
 
-export function rankProfileHealth(snapshot: Snapshot): HealthiestProfileResult {
-  let profileQuotaSum = 0;
-  let profileQuotaCount = 0;
-  let exhaustedCount = 0;
+const fracOf = (m: ModelQuota): number => m.remainingPercentage ?? (m.isExhausted ? 0 : 1);
 
-  let geminiSum = 0;
-  let geminiCount = 0;
-  let geminiExhausted = 0;
+/**
+ * The pool a normal agy session drains: the default agent model's pool, or for
+ * snapshots cached before that was recorded, the pool that carries buckets.
+ */
+function agentPoolOf(snapshot: Snapshot): { model: ModelQuota; pool: AgentPool } | undefined {
+  const id = snapshot.defaultModelId;
+  const model =
+    (id ? snapshot.models.find((m) => m.modelIds.includes(id)) : undefined) ?? snapshot.models.find((m) => m.groupName);
+  if (!model) return undefined;
 
-  let claudeSum = 0;
-  let claudeCount = 0;
-  let claudeExhausted = 0;
-
-  for (const m of snapshot.models) {
-    const isExhausted = Boolean(m.isExhausted || m.remainingPercentage === 0);
-    if (isExhausted) {
-      exhaustedCount += 1;
-    }
-    const frac = m.remainingPercentage ?? (isExhausted ? 0 : 1);
-    profileQuotaSum += frac;
-    profileQuotaCount += 1;
-
-    const text = (m.label + ' ' + (m.modelIds || []).join(' ') + ' ' + (m.groupName || '')).toLowerCase();
-    if (text.includes('gemini')) {
-      geminiSum += frac;
-      geminiCount += 1;
-      if (isExhausted) geminiExhausted += 1;
-    } else if (text.includes('claude')) {
-      claudeSum += frac;
-      claudeCount += 1;
-      if (isExhausted) claudeExhausted += 1;
-    }
-  }
-
-  const avgQuota = profileQuotaCount > 0 ? profileQuotaSum / profileQuotaCount : 0;
-  const geminiAvg = geminiCount > 0 ? geminiSum / geminiCount : avgQuota;
-  const claudeAvg = claudeCount > 0 ? claudeSum / claudeCount : avgQuota;
-
-  // The best profile is prioritized by:
-  // 1. Highest Gemini current quota & fewest exhausted Gemini models (weight: 10,000, penalty: -50,000)
-  // 2. Highest Claude current quota & fewest exhausted Claude models (weight: 100, penalty: -500)
-  // 3. Highest overall average quota & overall exhaustion (weight: 1, penalty: -10)
-  const score =
-    (geminiAvg * 10000 - geminiExhausted * 50000) +
-    (claudeAvg * 100 - claudeExhausted * 500) +
-    (avgQuota * 1 - exhaustedCount * 10);
-
+  const live = snapshot.quotaGroups?.find((g) => g.displayName === model.groupName)?.buckets.filter((b) => !b.disabled) ?? [];
+  const binding = live.reduce<(typeof live)[number] | undefined>(
+    (min, b) => (!min || (b.remainingFraction ?? 1) < (min.remainingFraction ?? 1) ? b : min),
+    undefined,
+  );
   return {
-    email: snapshot.email,
-    avgQuotaPercentage: Math.round(avgQuota * 100),
-    exhaustedCount,
-    totalModels: snapshot.models.length,
-    score,
-    geminiAvgQuotaPercentage: geminiCount > 0 ? Math.round(geminiAvg * 100) : undefined,
-    claudeAvgQuotaPercentage: claudeCount > 0 ? Math.round(claudeAvg * 100) : undefined,
+    model,
+    pool: {
+      name: model.groupName ?? model.label,
+      fraction: fracOf(model),
+      window: binding?.window,
+      timeUntilResetMs: model.timeUntilResetMs,
+    },
   };
 }
 
+export function rankProfileHealth(snapshot: Snapshot): HealthiestProfileResult {
+  const agent = agentPoolOf(snapshot);
+  const all = snapshot.models;
+  const others = agent ? all.filter((m) => (m.groupName ?? m.label) !== agent.pool.name) : all;
+  const avg = (ms: ModelQuota[]) => (ms.length > 0 ? ms.reduce((s, m) => s + fracOf(m), 0) / ms.length : 0);
+
+  return {
+    email: snapshot.email,
+    avgQuotaPercentage: Math.round(avg(all) * 100),
+    exhaustedCount: all.filter((m) => fracOf(m) === 0).length,
+    totalModels: all.length,
+    agentPool: agent?.pool,
+    otherFraction: avg(others),
+  };
+}
+
+/**
+ * Best account = most left in the pool agy will actually use (its weekly and 5h
+ * limits both count: the lower one wins). Other models only break ties. When
+ * every agent pool is empty, the one that refills first wins.
+ */
 export function findHealthiestProfile(
   snapshots: Snapshot[],
   activeEmail?: string | null,
 ): HealthiestProfileResult | null {
   if (snapshots.length === 0) return null;
 
+  const primary = (r: HealthiestProfileResult) => r.agentPool?.fraction ?? r.otherFraction;
   const ranked = snapshots.map(rankProfileHealth);
 
   ranked.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    // Tie-breaker: if current active account has equal top score, keep it
+    if (primary(b) !== primary(a)) return primary(b) - primary(a);
+    if (primary(a) === 0) {
+      const resetA = a.agentPool?.timeUntilResetMs ?? Infinity;
+      const resetB = b.agentPool?.timeUntilResetMs ?? Infinity;
+      if (resetA !== resetB) return resetA - resetB;
+    }
+    if (b.otherFraction !== a.otherFraction) return b.otherFraction - a.otherFraction;
+    // On a full tie, stay on the active account rather than switching for nothing.
     if (activeEmail) {
       if (a.email === activeEmail) return -1;
       if (b.email === activeEmail) return 1;
@@ -286,6 +294,13 @@ export function cmdStats(json: boolean, reset: boolean): void {
 
 export function printActiveProfile(profile: { email: string; label?: string }, healthiest: HealthiestProfileResult): void {
   const labelStr = profile.label ? cyan(` (${profile.label})`) : '';
-  const metricsStr = dim(`[${healthiest.avgQuotaPercentage}% capacity, ${healthiest.exhaustedCount} exhausted]`);
+  const pct = (f: number) => `${Math.round(f * 100)}%`;
+  const pool = healthiest.agentPool;
+  const poolStr = pool
+    ? `${pool.name} ${pct(pool.fraction)}` +
+      (pool.fraction < 1 && pool.window ? ` ${pool.window}` : '') +
+      (pool.fraction < 1 && pool.timeUntilResetMs ? `, resets in ${humanDuration(pool.timeUntilResetMs)}` : '')
+    : `${healthiest.avgQuotaPercentage}% capacity`;
+  const metricsStr = dim(`[${poolStr} · others ${pct(healthiest.otherFraction)}]`);
   console.log(`${green('active')} ${bold(profile.email)}${labelStr} ${metricsStr}`);
 }

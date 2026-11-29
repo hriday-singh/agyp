@@ -161,81 +161,97 @@ describe('token file and vault fallback', () => {
 });
 
 describe('healthiest profile auto-selection', () => {
-  it('ranks profiles by health score and chooses zero-exhausted over exhausted pools', () => {
-    const snapshots = [
-      {
-        email: 'exhausted@gmail.com',
-        models: [
-          { label: 'Gemini 3.1 Pro', modelIds: ['gemini-3.1-pro'], remainingPercentage: 0, isExhausted: true },
-          { label: 'Claude', modelIds: ['claude'], remainingPercentage: 1, isExhausted: false },
-        ],
-      },
-      {
-        email: 'healthy@gmail.com',
-        models: [
-          { label: 'Gemini 3.1 Pro', modelIds: ['gemini-3.1-pro'], remainingPercentage: 0.8, isExhausted: false },
-          { label: 'Claude', modelIds: ['claude'], remainingPercentage: 0.7, isExhausted: false },
-        ],
-      },
-    ];
+  const H = 3_600_000;
+  const DAY = 24 * H;
+  const GROUP = 'Claude and GPT models';
+  // One account as parseSnapshot builds it: agent pool folded to its lowest live bucket.
+  const account = (
+    email: string,
+    o: { weekly: number; fiveH: number; gemini: number; resetMs?: number; fiveHPaused?: boolean },
+  ) => {
+    const pool = o.fiveHPaused ? o.weekly : Math.min(o.weekly, o.fiveH);
+    return {
+      email,
+      defaultModelId: 'claude-sonnet-4-6',
+      quotaGroups: [
+        {
+          displayName: GROUP,
+          buckets: [
+            { bucketId: '3p-weekly', displayName: 'Weekly', window: 'weekly', remainingFraction: o.weekly },
+            { bucketId: '3p-5h', displayName: '5h', window: '5h', remainingFraction: o.fiveH, disabled: o.fiveHPaused },
+          ],
+        },
+      ],
+      models: [
+        {
+          label: 'Claude Sonnet 4.6',
+          modelIds: ['claude-sonnet-4-6'],
+          remainingPercentage: pool,
+          isExhausted: pool === 0,
+          groupName: GROUP,
+          timeUntilResetMs: o.resetMs,
+        },
+        { label: 'Gemini 3 Flash', modelIds: ['gemini-3-flash'], remainingPercentage: o.gemini, isExhausted: o.gemini === 0 },
+      ],
+    };
+  };
 
-    const ranked = snapshots.map(rankProfileHealth);
-    expect(ranked.find((r) => r.email === 'healthy@gmail.com')?.exhaustedCount).toBe(0);
-    expect(ranked.find((r) => r.email === 'exhausted@gmail.com')?.exhaustedCount).toBe(1);
-
-    const healthiest = findHealthiestProfile(snapshots);
-    expect(healthiest?.email).toBe('healthy@gmail.com');
+  it('does not pick an account whose weekly limit is nearly gone just because 5h and Gemini are full', () => {
+    const best = findHealthiestProfile([
+      account('weekly-low@gmail.com', { weekly: 0.05, fiveH: 1, gemini: 1, resetMs: 5 * DAY }),
+      account('fresh@gmail.com', { weekly: 1, fiveH: 1, gemini: 0.4 }),
+    ]);
+    expect(best?.email).toBe('fresh@gmail.com');
+    expect(best?.agentPool?.fraction).toBe(1);
   });
 
-  it('handles empty models gracefully with 0 avg quota', () => {
-    const health = rankProfileHealth({ email: 'empty@gmail.com', models: [] });
-    expect(health.avgQuotaPercentage).toBe(0);
-    expect(health.exhaustedCount).toBe(0);
-    expect(health.score).toBe(0);
+  it('reports the binding window of the agent pool', () => {
+    const r = rankProfileHealth(account('a@gmail.com', { weekly: 0.05, fiveH: 1, gemini: 1, resetMs: 5 * DAY }));
+    expect(r.agentPool).toMatchObject({ name: GROUP, fraction: 0.05, window: 'weekly', timeUntilResetMs: 5 * DAY });
+    expect(r.otherFraction).toBe(1);
   });
 
-  it('prioritizes models with higher Gemini quota when exhausted count is identical', () => {
-    const snapshots = [
-      {
-        email: 'lower-gemini@gmail.com',
-        models: [
-          { label: 'Gemini 3.1 Pro', modelIds: ['gemini-3.1-pro'], remainingPercentage: 0.2, isExhausted: false },
-          { label: 'Claude 3.7 Sonnet', modelIds: ['claude-3.7-sonnet'], remainingPercentage: 0.9, isExhausted: false },
-        ],
-      },
-      {
-        email: 'higher-gemini@gmail.com',
-        models: [
-          { label: 'Gemini 3.1 Pro', modelIds: ['gemini-3.1-pro'], remainingPercentage: 0.8, isExhausted: false },
-          { label: 'Claude 3.7 Sonnet', modelIds: ['claude-3.7-sonnet'], remainingPercentage: 0.1, isExhausted: false },
-        ],
-      },
-    ];
-
-    const healthiest = findHealthiestProfile(snapshots);
-    expect(healthiest?.email).toBe('higher-gemini@gmail.com');
+  it('ignores a paused 5h bucket once weekly is spent and ranks the account last', () => {
+    const best = findHealthiestProfile([
+      account('spent@gmail.com', { weekly: 0, fiveH: 1, fiveHPaused: true, gemini: 1, resetMs: 3 * DAY }),
+      account('half@gmail.com', { weekly: 0.5, fiveH: 0.5, gemini: 0 }),
+    ]);
+    expect(best?.email).toBe('half@gmail.com');
   });
 
-  it('breaks ties on Gemini quota using Claude quota', () => {
-    const snapshots = [
-      {
-        email: 'low-claude@gmail.com',
-        models: [
-          { label: 'Gemini 3.1 Pro', modelIds: ['gemini-3.1-pro'], remainingPercentage: 0.8, isExhausted: false },
-          { label: 'Claude 3.7 Sonnet', modelIds: ['claude-3.7-sonnet'], remainingPercentage: 0.3, isExhausted: false },
-        ],
-      },
-      {
-        email: 'high-claude@gmail.com',
-        models: [
-          { label: 'Gemini 3.1 Pro', modelIds: ['gemini-3.1-pro'], remainingPercentage: 0.8, isExhausted: false },
-          { label: 'Claude 3.7 Sonnet', modelIds: ['claude-3.7-sonnet'], remainingPercentage: 0.9, isExhausted: false },
-        ],
-      },
-    ];
+  it('when every agent pool is empty, picks the one that refills first', () => {
+    const best = findHealthiestProfile([
+      account('days@gmail.com', { weekly: 0, fiveH: 1, fiveHPaused: true, gemini: 1, resetMs: 3 * DAY }),
+      account('soon@gmail.com', { weekly: 0.8, fiveH: 0, gemini: 0.2, resetMs: 1 * H }),
+    ]);
+    expect(best?.email).toBe('soon@gmail.com');
+  });
 
-    const healthiest = findHealthiestProfile(snapshots);
-    expect(healthiest?.email).toBe('high-claude@gmail.com');
+  it('breaks agent-pool ties on other models, then keeps the active account', () => {
+    const lowGemini = account('low@gmail.com', { weekly: 1, fiveH: 1, gemini: 0.3 });
+    const highGemini = account('high@gmail.com', { weekly: 1, fiveH: 1, gemini: 0.9 });
+    expect(findHealthiestProfile([lowGemini, highGemini])?.email).toBe('high@gmail.com');
+
+    const twin = account('twin@gmail.com', { weekly: 1, fiveH: 1, gemini: 0.9 });
+    expect(findHealthiestProfile([highGemini, twin], 'twin@gmail.com')?.email).toBe('twin@gmail.com');
+  });
+
+  it('falls back to the bucketed pool for snapshots cached without defaultModelId', () => {
+    const { defaultModelId: _drop, ...old } = account('old@gmail.com', { weekly: 0.1, fiveH: 1, gemini: 1 });
+    expect(rankProfileHealth(old).agentPool?.fraction).toBe(0.1);
+  });
+
+  it('ranks by overall average when no agent pool exists', () => {
+    const best = findHealthiestProfile([
+      { email: 'dry@gmail.com', models: [{ label: 'Gemini', modelIds: ['g'], remainingPercentage: 0, isExhausted: true }] },
+      { email: 'wet@gmail.com', models: [{ label: 'Gemini', modelIds: ['g'], remainingPercentage: 0.6, isExhausted: false }] },
+    ]);
+    expect(best?.email).toBe('wet@gmail.com');
+    expect(rankProfileHealth({ email: 'empty@gmail.com', models: [] })).toMatchObject({
+      avgQuotaPercentage: 0,
+      exhaustedCount: 0,
+      otherFraction: 0,
+    });
   });
 });
 

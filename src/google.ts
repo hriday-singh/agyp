@@ -74,6 +74,8 @@ export interface Snapshot {
   promptCredits?: PromptCredits;
   models: ModelQuota[];
   quotaGroups?: QuotaGroup[];
+  /** Model agy's agent runs by default; its pool is what a session actually drains. */
+  defaultModelId?: string;
 }
 
 /**
@@ -433,6 +435,8 @@ export function parseSnapshot(
     promptCredits,
     models,
     quotaGroups,
+    defaultModelId:
+      typeof modelsResponse['defaultAgentModelId'] === 'string' ? modelsResponse['defaultAgentModelId'] : undefined,
   };
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CLOUDCODE, matchModelToGroup, parseQuotaGroups, parseSnapshot, shouldShowModel } from '../src/google.js';
+import { agyUserAgent, CLOUDCODE, matchModelToGroup, parseQuotaGroups, parseSnapshot, shouldShowModel } from '../src/google.js';
 import { bar, humanDuration, renderSnapshot } from '../src/render.js';
 
 describe('quota parsing', () => {
@@ -342,6 +342,15 @@ describe('quota parsing', () => {
 
   it('defaults CLOUDCODE.baseUrl to daily-cloudcode-pa.googleapis.com', () => {
     expect(CLOUDCODE.baseUrl).toBe('https://daily-cloudcode-pa.googleapis.com');
+  });
+
+  // Google only returns the "Gemini Models" quota group to an agy CLI user agent.
+  it('sends the same User-Agent as agy itself', () => {
+    expect(agyUserAgent('1.5.20', 'win32', 'x64')).toBe(
+      'antigravity/cli/1.5.20 (aidev_client; os_type=windows; arch=amd64; auth_method=consumer)',
+    );
+    expect(agyUserAgent(null, 'darwin', 'arm64')).toMatch(/^antigravity\/cli\/1\.5\.20 \(aidev_client; os_type=darwin; arch=arm64;/);
+    expect(CLOUDCODE.metadata).toEqual({ ideType: 'ANTIGRAVITY' });
   });
 });
 

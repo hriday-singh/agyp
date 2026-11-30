@@ -12,7 +12,7 @@
 
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { agyPath } from './agy.js';
+import { agyPath, agyVersion } from './agy.js';
 import { vaultDir } from './vault.js';
 
 export const OAUTH = {
@@ -25,9 +25,34 @@ export const OAUTH = {
 
 export const CLOUDCODE = {
   baseUrl: process.env.ANTIGRAVITY_ENDPOINT || 'https://daily-cloudcode-pa.googleapis.com',
-  userAgent: 'antigravity',
-  metadata: { ideType: 'ANTIGRAVITY', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' },
+  // Exactly what agy 1.5.x sends to loadCodeAssist (captured via CLOUD_CODE_URL).
+  metadata: { ideType: 'ANTIGRAVITY' },
 };
+
+/** Fallback when `agy --version` can't be read: a version Google accepts. */
+const FALLBACK_AGY_VERSION = '1.5.20';
+
+/**
+ * The User-Agent agy itself sends. Google gates quota features on it:
+ * retrieveUserQuotaSummary only returns the "Gemini Models" group (its weekly
+ * and 5h buckets) for `antigravity/cli/<version>` with a recent version; a bare
+ * `antigravity` gets the Claude/GPT group only.
+ */
+export function agyUserAgent(
+  version: string | null,
+  platform: string = process.platform,
+  arch: string = process.arch,
+): string {
+  const os = platform === 'win32' ? 'windows' : platform;
+  const goArch = arch === 'x64' ? 'amd64' : arch === 'ia32' ? '386' : arch;
+  return `antigravity/cli/${version ?? FALLBACK_AGY_VERSION} (aidev_client; os_type=${os}; arch=${goArch}; auth_method=consumer)`;
+}
+
+let cachedUserAgent: string | undefined;
+function userAgent(): string {
+  // ponytail: one `agy --version` spawn per process, memoized.
+  return (cachedUserAgent ??= agyUserAgent(agyVersion()));
+}
 
 export interface ModelQuota {
   label: string;
@@ -207,7 +232,7 @@ async function cloudCode(path: string, accessToken: string, body: unknown): Prom
   const headers = {
     Authorization: `Bearer ${accessToken}`,
     'Content-Type': 'application/json',
-    'User-Agent': CLOUDCODE.userAgent,
+    'User-Agent': userAgent(),
   };
 
   let primaryRes: Response | undefined;

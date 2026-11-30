@@ -97,7 +97,7 @@ export interface PlanStatistics {
   totalAvailableCredits: number;
   totalMonthlyCredits: number;
   modelStats: Record<string, { totalRemainingFrac: number; count: number; exhaustedCount: number }>;
-  bestProfileForUse?: { email: string; avgQuotaPercentage: number };
+  bestProfileForUse?: { email: string; avgQuotaPercentage: number; agentPool?: AgentPool };
 }
 
 export interface AgentPool {
@@ -212,15 +212,19 @@ export function calculatePlanStats(snapshots: Snapshot[]): PlanStatistics {
       totalMonthlyCredits += snap.promptCredits.monthly;
     }
 
-    for (const m of snap.models) {
-      const entry = modelStats[m.label] || { totalRemainingFrac: 0, count: 0, exhaustedCount: 0 };
-      const isExhausted = Boolean(m.isExhausted || m.remainingPercentage === 0);
-      const frac = m.remainingPercentage ?? (isExhausted ? 0 : 1);
+    const add = (key: string, frac: number) => {
+      const entry = modelStats[key] || { totalRemainingFrac: 0, count: 0, exhaustedCount: 0 };
       entry.totalRemainingFrac += frac;
       entry.count += 1;
-      if (isExhausted) entry.exhaustedCount += 1;
-      modelStats[m.label] = entry;
+      if (frac <= 0) entry.exhaustedCount += 1;
+      modelStats[key] = entry;
+    };
+    // Pooled models share their group's buckets: one row per pool window, not per model.
+    // Paused buckets (the 5h window once the weekly one is spent) are skipped.
+    for (const g of snap.quotaGroups ?? []) {
+      for (const b of g.buckets) if (!b.disabled) add(`${g.displayName} · ${b.window ?? b.displayName}`, b.remainingFraction ?? 0);
     }
+    for (const m of snap.models) if (!m.groupName) add(m.label, fracOf(m));
   }
 
   const best = findHealthiestProfile(snapshots);
@@ -231,7 +235,7 @@ export function calculatePlanStats(snapshots: Snapshot[]): PlanStatistics {
     totalAvailableCredits,
     totalMonthlyCredits,
     modelStats,
-    bestProfileForUse: best ? { email: best.email, avgQuotaPercentage: best.avgQuotaPercentage } : undefined,
+    bestProfileForUse: best ? { email: best.email, avgQuotaPercentage: best.avgQuotaPercentage, agentPool: best.agentPool } : undefined,
   };
 }
 
@@ -277,7 +281,7 @@ export function cmdStats(json: boolean, reset: boolean): void {
     );
   }
 
-  console.log(bold('\nModel Quota Pools (Average Across Accounts)'));
+  console.log(bold('\nQuota Pools (Average Across Accounts)'));
   for (const [model, data] of Object.entries(stats.modelStats).sort((a, b) => a[0].localeCompare(b[0]))) {
     const avgFrac = data.count > 0 ? data.totalRemainingFrac / data.count : 0;
     const exhaustedStr = data.exhaustedCount > 0 ? red(` (${data.exhaustedCount} exhausted)`) : '';
@@ -288,7 +292,11 @@ export function cmdStats(json: boolean, reset: boolean): void {
 
   if (stats.bestProfileForUse) {
     console.log(bold('\nRecommended Profile'));
-    console.log(`  ${green('●')} ${bold(stats.bestProfileForUse.email)} ${dim(`(${stats.bestProfileForUse.avgQuotaPercentage}% average capacity)`)}`);
+    const { email, agentPool: pool, avgQuotaPercentage } = stats.bestProfileForUse;
+    const why = pool
+      ? `${pool.name} ${Math.round(pool.fraction * 100)}%${pool.fraction < 1 && pool.window ? ` ${pool.window}` : ''}, the pool agy uses`
+      : `${avgQuotaPercentage}% average capacity`;
+    console.log(`  ${green('●')} ${bold(email)} ${dim(`(${why})`)}`);
   }
 }
 

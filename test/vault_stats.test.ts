@@ -44,6 +44,37 @@ describe('usage & plan statistics', () => {
     expect(stats.bestProfileForUse?.email).toBe('pro@gmail.com');
   });
 
+  it('reports pooled models once per pool window, skipping paused buckets', () => {
+    const pools = (gemini: number, claudeWeekly: number) => [
+      { displayName: 'Gemini Models', buckets: [
+        { bucketId: 'g-w', displayName: 'Weekly', window: 'weekly', remainingFraction: gemini },
+        { bucketId: 'g-5', displayName: '5h', window: '5h', remainingFraction: 1 },
+      ] },
+      { displayName: 'Claude and GPT models', buckets: [
+        { bucketId: 'c-w', displayName: 'Weekly', window: 'weekly', remainingFraction: claudeWeekly },
+        { bucketId: 'c-5', displayName: '5h', window: '5h', remainingFraction: 1, disabled: claudeWeekly === 0 },
+      ] },
+    ];
+    const models = [
+      { label: 'Gemini 4 Hydrogen', modelIds: ['g4'], groupName: 'Gemini Models', remainingPercentage: 0.8 },
+      { label: 'Claude Sonnet 4.6', modelIds: ['cs'], groupName: 'Claude and GPT models', remainingPercentage: 0 },
+    ];
+    const stats = calculatePlanStats([
+      { email: 'a@gmail.com', models, quotaGroups: pools(0.8, 0) },
+      { email: 'b@gmail.com', models, quotaGroups: pools(0.2, 1) },
+    ]);
+
+    expect(Object.keys(stats.modelStats).sort()).toEqual([
+      'Claude and GPT models · 5h',
+      'Claude and GPT models · weekly',
+      'Gemini Models · 5h',
+      'Gemini Models · weekly',
+    ]);
+    expect(stats.modelStats['Gemini Models · weekly']).toMatchObject({ totalRemainingFrac: 1, count: 2, exhaustedCount: 0 });
+    expect(stats.modelStats['Claude and GPT models · weekly']).toMatchObject({ count: 2, exhaustedCount: 1 });
+    expect(stats.modelStats['Claude and GPT models · 5h']?.count).toBe(1);
+  });
+
   it('caches and clears usage snapshots', () => {
     clearUsageCache();
     recordUsageSnapshot({

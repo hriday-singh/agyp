@@ -26,6 +26,9 @@ ${bold('COMMANDS')}
   adopt [label] [--label <name>]  Save current agy login as profile (aliases: save, capture, claim)
   login [label] [--label <name>]  Add a new account profile (aliases: add, signin, auth)
   list                            List saved profiles and active one (aliases: ls, show, all)
+  disable <target>                Disable a profile and switch if it is active
+  enable <target>                 Make a disabled profile available for use again
+  refresh [target]                Renew a saved access token (defaults to the active account)
   use <target>                    Make a profile agy's active account (aliases: switch, select, set)
   run [target] [-- args]          Switch profile and launch agy CLI (aliases: start, exec, launch)
   auto                            Auto-select and switch to the healthiest profile (aliases: auto-use)
@@ -71,6 +74,16 @@ ${bold('EXAMPLES')}
 `;
 
 export const COMMAND_HELP: Record<string, string> = {
+  disable: `agyp disable <target> [--force]
+  Keeps the account saved. Usage still fetches its quota and marks it disabled.
+  When disabling the active account, switches to the best remaining enabled account,
+  including one with zero quota. The switch must succeed for the change to take effect.`,
+  enable: `agyp enable <target>
+  Makes the saved account available to use, run, best, and stats again.`,
+  refresh: `agyp refresh [target] [--force]
+  Requests and saves a fresh access token without opening a browser. Defaults to
+  the active account. An explicitly named disabled account can also be refreshed.
+  Close a running agy before refreshing its active credential.`,
   adopt: `${bold('agyp adopt')} - Save current agy sign-in as a profile
 
 ${bold('USAGE')}
@@ -154,8 +167,8 @@ ${bold('USAGE')}
   agyp use --auto [--force]
 
 ${bold('DESCRIPTION')}
-  Checks quotas across all saved profiles, ranks them by health (prioritizing highest Gemini
-  quota first, then Claude quota), and activates the best profile.
+  Checks quota for enabled profiles and activates the one with the most capacity
+  in the quota pool used by the agent.
 `,
 
   autorun: `${bold('agyp autorun')} - Auto-select healthiest profile and launch agy
@@ -181,7 +194,7 @@ ${bold('USAGE')}
 
 ${bold('DESCRIPTION')}
   Fetches remaining model quota and prompt credits for saved profiles.
-  Defaults to querying all saved profiles.
+  Defaults to querying all saved profiles, including accounts marked disabled.
 
 ${bold('OPTIONS')}
   --all     Query all saved profiles (default behavior).
@@ -258,7 +271,7 @@ ${bold('USAGE')}
   agyp statistics [--json] [--reset]
 
 ${bold('DESCRIPTION')}
-  Displays aggregate usage statistics across all saved accounts: subscription plans/tiers,
+  Displays aggregate usage statistics across enabled accounts: subscription plans/tiers,
   combined prompt credits, average model quota capacity, and account recommendations.
 
 ${bold('OPTIONS')}

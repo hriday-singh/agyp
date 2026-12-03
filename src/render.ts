@@ -96,10 +96,10 @@ export function bar(fraction: number, width = 20): string {
   return tint(glyphs);
 }
 
-export function renderSnapshot(snapshot: Snapshot, showModels = false): string {
+export function renderSnapshot(snapshot: Snapshot, showModels = false, disabled = false): string {
   const lines: string[] = [];
   const plan = snapshot.planType ? dim(` (${snapshot.planType})`) : '';
-  lines.push(bold(snapshot.email) + plan);
+  lines.push(bold(snapshot.email) + (disabled ? dim(' [disabled]') : '') + plan);
 
   if (snapshot.promptCredits) {
     const { available, monthly, remainingPercentage } = snapshot.promptCredits;

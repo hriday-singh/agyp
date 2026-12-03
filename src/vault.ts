@@ -26,6 +26,7 @@ export const PENDING_ACCOUNT = '_pending';
 export interface ProfileMeta {
   email: string;
   label?: string;
+  disabled?: boolean;
   /** sha256(refresh_token) truncated; identity check without exposing the token. */
   fingerprint: string;
   /** Cloud Code project, cached so quota lookups skip loadCodeAssist. */
@@ -161,6 +162,7 @@ export function activeEmail(index: VaultIndex): string | null {
 }
 
 export function install(index: VaultIndex, profile: ProfileMeta): VaultIndex {
+  requireEnabled(profile);
   const raw = getSecret(profile.email);
   if (!raw) {
     throw new UserError(
@@ -168,7 +170,12 @@ export function install(index: VaultIndex, profile: ProfileMeta): VaultIndex {
     );
   }
   writeLive(raw);
+  if (readLiveRaw() !== raw) throw new UserError('could not verify the installed credential');
   return { ...upsert(index, { ...profile, lastUsed: new Date().toISOString() }), active: profile.email };
+}
+
+export function requireEnabled(profile: ProfileMeta): void {
+  if (profile.disabled) throw new UserError(`${profile.email} is disabled. Run \`agyp enable ${profile.email}\` first.`);
 }
 
 export function validateLabel(label: string, currentEmail?: string, index?: VaultIndex): string {

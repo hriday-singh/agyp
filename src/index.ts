@@ -7,12 +7,13 @@
  * "swap that entry", and everything else in this file exists to make sure the
  * swap never loses or crosses tokens between accounts.
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import * as agy from './agy.js';
 import { UserError, parseArgs } from './args.js';
 import { guestBrowserEnv } from './browser.js';
 import { describeDiff, loadCatalog, parseAgyModels, removeCatalog, trackCatalog } from './catalog.js';
-import { fetchEmail, fetchQuota, refreshAccessToken, type Snapshot } from './google.js';
+import { fetchEmail, refreshAccessToken, renewCredential, type Snapshot } from './google.js';
 import { COMMAND_HELP, HELP } from './help.js';
 import * as keyring from './keyring.js';
 import { bold, cyan, dim, green, red, renderSnapshot, spinner, yellow } from './render.js';
@@ -22,7 +23,7 @@ import { ALL_COMMAND_NAMES, COMMAND_ALIASES, findBestMatch, formatSuggestion } f
 import {
   PENDING_ACCOUNT, VAULT_SERVICE, activeEmail, delSecret, fingerprint,
   getSecret, indexPath, install, loadIndex, pickDefault, resolve, saveIndex,
-  secretsDir, setSecret, snapshotFor, upsert, validateLabel,
+  requireEnabled, secretsDir, setSecret, snapshotFor, upsert, validateLabel,
   type ProfileMeta, type VaultIndex,
 } from './vault.js';
 
@@ -125,6 +126,7 @@ async function cmdAdopt(label: string | undefined): Promise<void> {
   const existing = index.profiles.find((p) => p.email === email);
   setSecret(email, raw);
   const meta: ProfileMeta = {
+    ...existing,
     email,
     label: validLabel ?? existing?.label,
     fingerprint: fingerprint(agy.parseBlob(raw).token.refresh_token),
@@ -205,6 +207,7 @@ async function cmdLogin(
   setSecret(email, fresh);
   const finalLabel = validLabel ?? existing?.label;
   index = upsert(index, {
+    ...existing,
     email,
     label: finalLabel,
     fingerprint: fingerprint(agy.parseBlob(fresh).token.refresh_token),
@@ -212,7 +215,11 @@ async function cmdLogin(
     addedAt: existing?.addedAt ?? now(),
     lastUsed: now(),
   });
-  saveIndex({ ...index, active: email });
+  if (existing?.disabled) {
+    if (previous) agy.writeLive(previous);
+    else agy.clearLive();
+  }
+  saveIndex({ ...index, active: existing?.disabled ? activeEmail(index) ?? undefined : email });
   delSecret(PENDING_ACCOUNT);
   console.log(`${green(existing ? 're-authenticated' : 'added')} ${bold(email)}${finalLabel ? dim(` (${finalLabel})`) : ''}`);
 }
@@ -240,7 +247,8 @@ function cmdList(json: boolean): void {
     const marker = profile.email === active ? green('●') : dim('○');
     const label = profile.label ? cyan(` ${profile.label}`) : '';
     const used = profile.lastUsed ? dim(`  last used ${profile.lastUsed.slice(0, 10)}`) : '';
-    console.log(`${marker} ${String(i + 1).padStart(2)}. ${profile.email.padEnd(30)}${label}${used}`);
+    const disabled = profile.disabled ? dim(' [disabled]') : '';
+    console.log(`${marker} ${String(i + 1).padStart(2)}. ${profile.email.padEnd(30)}${label}${disabled}${used}`);
   });
   if (!active) warn('agy is not signed in as any saved profile. Run `agyp use <target>` or `agyp adopt`.');
 }
@@ -278,6 +286,9 @@ async function cmdRun(
     index = install(index, profile);
     saveIndex(index);
     info(`running as ${profile.email}`);
+  } else {
+    const active = activeEmail(index);
+    if (active) requireEnabled(resolve(index, active));
   }
 
   // If agy decides it needs a fresh sign-in mid-session, that page gets the same
@@ -300,8 +311,10 @@ async function resolveHealthiestProfile(
     throw new UserError('no profiles found. Run `agyp adopt` or `agyp login`.');
   }
 
+  const enabled = index.profiles.filter((profile) => !profile.disabled);
+  if (!enabled.length) throw new UserError('no enabled profiles available. Run `agyp enable <target>` first.');
   const stop = spinner('checking accounts for healthiest quota');
-  const results = await Promise.allSettled(index.profiles.map(snapshotFor)).finally(stop);
+  const results = await Promise.allSettled(enabled.map(snapshotFor)).finally(stop);
   const validSnapshots: Snapshot[] = [];
 
   results.forEach((res) => {
@@ -322,19 +335,86 @@ async function resolveHealthiestProfile(
   return { profile, healthiest };
 }
 
+function savedProfile(index: VaultIndex, email: string): ProfileMeta {
+  const profile = index.profiles.find((entry) => entry.email === email);
+  if (!profile) throw new UserError(`${email} is no longer a saved profile`);
+  return profile;
+}
+
 async function cmdAutoUse(force: boolean): Promise<void> {
   requireIdle(force);
   const stopSync = spinner('syncing credential');
   let index: VaultIndex;
   try {
     index = await syncBack(loadIndex());
+    saveIndex(index);
   } finally {
     stopSync();
   }
 
   const { profile, healthiest } = await resolveHealthiestProfile(index);
-  saveIndex(install(index, profile));
+  const latest = loadIndex();
+  requireIdle(force);
+  saveIndex(install(latest, savedProfile(latest, profile.email)));
   printActiveProfile(profile, healthiest);
+}
+
+async function cmdAvailability(target: string, disabled: boolean, force: boolean): Promise<void> {
+  let index = loadIndex();
+  const email = resolve(index, target).email;
+  if (disabled) {
+    const synced = await syncBack(index);
+    if (synced !== index) saveIndex(synced);
+    index = synced;
+  }
+  let next = upsert(index, { ...savedProfile(index, email), disabled });
+  let activated: string | undefined;
+  if (disabled && activeEmail(index) === email) {
+    requireIdle(force);
+    if (!next.profiles.some((p) => !p.disabled)) {
+      throw new UserError('this is the last enabled account. Enable another account before disabling it.');
+    }
+    const replacement = await resolveHealthiestProfile(next);
+    requireIdle(force);
+    if (activeEmail(index) !== email) throw new UserError('active account changed. Run disable again.');
+    index = loadIndex();
+    next = upsert(index, { ...savedProfile(index, email), disabled });
+    next = install(next, savedProfile(next, replacement.profile.email));
+    activated = replacement.profile.email;
+  }
+  saveIndex(next);
+  console.log(`${disabled ? 'disabled' : 'enabled'} ${email}`);
+  if (activated) console.log(`active ${activated}`);
+}
+
+async function cmdRefresh(target: string | undefined, force: boolean): Promise<void> {
+  const before = loadIndex();
+  const index = await syncBack(before);
+  if (index !== before) saveIndex(index);
+  const active = activeEmail(index);
+  const selected = target ?? active;
+  if (!selected) throw new UserError('no active saved account. Run `agyp refresh <target>`.');
+  const profile = resolve(index, selected);
+  const isActive = profile.email === active;
+  if (isActive) requireIdle(force);
+  const raw = getSecret(profile.email);
+  if (!raw) throw new UserError(`no stored credential for ${profile.email}`);
+  const stop = spinner(`refreshing ${profile.email}`);
+  const fresh = await renewCredential(raw).finally(stop);
+  const latest = loadIndex();
+  const current = savedProfile(latest, profile.email);
+  if ((activeEmail(latest) === profile.email) !== isActive || getSecret(profile.email) !== raw ||
+      (isActive && agy.readLiveRaw() !== raw)) {
+    throw new UserError('credential changed during refresh. Run refresh again.');
+  }
+  if (isActive) {
+    requireIdle(force);
+    agy.writeLive(fresh);
+    if (agy.readLiveRaw() !== fresh) throw new UserError('could not verify the refreshed live credential');
+  }
+  setSecret(profile.email, fresh);
+  saveIndex(upsert(latest, { ...current, fingerprint: fingerprint(agy.parseBlob(fresh).token.refresh_token) }));
+  console.log(`refreshed ${profile.email}`);
 }
 
 async function cmdAutoRun(
@@ -346,13 +426,16 @@ async function cmdAutoRun(
   let index: VaultIndex;
   try {
     index = await syncBack(loadIndex());
+    saveIndex(index);
   } finally {
     stopSync();
   }
 
   requireIdle(force);
   const { profile, healthiest } = await resolveHealthiestProfile(index);
-  index = install(index, profile);
+  const latest = loadIndex();
+  requireIdle(force);
+  index = install(latest, savedProfile(latest, profile.email));
   saveIndex(index);
   printActiveProfile(profile, healthiest);
 
@@ -367,7 +450,7 @@ async function cmdAutoRun(
 }
 
 async function cmdUsage(target: string | undefined, json: boolean, showModels = false): Promise<void> {
-  let index = loadIndex();
+  const index = loadIndex();
   if (index.profiles.length === 0) throw new UserError('no profiles found. Run `agyp adopt` or `agyp login`.');
 
   // No target means every profile: the usual question is "how much is left across
@@ -377,25 +460,30 @@ async function cmdUsage(target: string | undefined, json: boolean, showModels = 
 
   const stop = spinner(targets.length > 1 ? `checking ${targets.length} accounts` : `checking ${targets[0]!.email}`);
   const results = await Promise.allSettled(targets.map(snapshotFor)).finally(stop);
-  const snapshots: Snapshot[] = [];
+  const snapshots: (Snapshot & { disabled: boolean; error?: string })[] = [];
+  const latest = loadIndex();
+  let updated = latest;
 
   results.forEach((result, i) => {
-    const profile = targets[i]!;
+    const email = targets[i]!.email;
+    const profile = latest.profiles.find((p) => p.email === email);
+    if (!profile) return;
+    const disabled = Boolean(profile.disabled);
     if (result.status === 'rejected') {
       const reason = result.reason instanceof Error ? result.reason.message : String(result.reason);
-      if (json) snapshots.push({ email: profile.email, models: [] });
-      else console.log(`${bold(profile.email)}\n  ${red(reason)}`);
+      snapshots.push({ email, models: [], disabled, error: reason });
+      if (!json) console.log(`${bold(email)}${disabled ? dim(' [disabled]') : ''}\n  ${red(reason)}`);
       return;
     }
-    snapshots.push(result.value.snapshot);
+    snapshots.push({ ...result.value.snapshot, disabled });
     if (result.value.projectId && result.value.projectId !== profile.projectId) {
-      index = upsert(index, { ...profile, projectId: result.value.projectId });
+      updated = upsert(updated, { ...profile, projectId: result.value.projectId });
     }
-    if (!json) console.log(renderSnapshot(result.value.snapshot, showModels) + '\n');
+    if (!json) console.log(renderSnapshot(result.value.snapshot, showModels, disabled) + '\n');
   });
 
-  recordUsageSnapshots(snapshots);
-  saveIndex(index);
+  recordUsageSnapshots(results.flatMap((r) => r.status === 'fulfilled' ? [r.value.snapshot] : []));
+  if (updated !== latest) saveIndex(updated);
   if (json) console.log(JSON.stringify(all ? snapshots : snapshots[0], null, 2));
 }
 
@@ -605,8 +693,8 @@ function cmdDoctor(): void {
 
 // ---------------------------------------------------------------- entrypoint
 
-async function main(): Promise<void> {
-  const { command, positional, flags, options, passthrough } = parseArgs(process.argv.slice(2));
+export async function main(argv = process.argv.slice(2)): Promise<void> {
+  const { command, positional, flags, options, passthrough } = parseArgs(argv);
   const primaryCommand = COMMAND_ALIASES[command] ?? command;
 
   if (flags.has('version') || command === '-v' || command === 'version') {
@@ -641,6 +729,12 @@ async function main(): Promise<void> {
       return cmdLogin(label, force, defaultBrowser, passthrough);
     case 'list':
       return cmdList(json);
+    case 'enable':
+    case 'disable':
+      if (!target) throw new UserError(`${primaryCommand}: which profile? \`agyp list\` to see them`);
+      return cmdAvailability(target, primaryCommand === 'disable', force);
+    case 'refresh':
+      return cmdRefresh(target, force);
     case 'use':
       if (flags.has('auto') || flags.has('best') || target === 'auto' || target === 'best') return cmdAutoUse(force);
       if (!target) throw new UserError('use: which profile? `agyp list` to see them');
@@ -681,7 +775,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err: unknown) => {
+if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) main().catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err);
   console.error(`${red('error')} ${message}`);
   if (process.env.DEBUG && err instanceof Error && err.stack) {

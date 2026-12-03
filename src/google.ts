@@ -12,7 +12,7 @@
 
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { agyPath, agyVersion } from './agy.js';
+import { agyPath, agyVersion, parseBlob } from './agy.js';
 import { vaultDir } from './vault.js';
 
 export const OAUTH = {
@@ -187,7 +187,9 @@ function clientSecrets(): string[] {
   return cachedSecrets;
 }
 
-export async function refreshAccessToken(refreshToken: string): Promise<string> {
+class RetryableRefreshError extends Error {}
+
+async function exchangeToken(refreshToken: string): Promise<{ accessToken: string; expiresIn?: number; refreshToken?: string }> {
   // ponytail: agy ships more than one desktop client; try each until Google accepts it.
   const secrets = clientSecrets();
   let res!: Response;
@@ -208,15 +210,40 @@ export async function refreshAccessToken(refreshToken: string): Promise<string> 
     }
   }
   if (!res.ok) {
-    const body = await res.text();
-    if (res.status === 400 || res.status === 401) {
-      throw new Error('refresh token rejected; this profile needs `agyp login` again');
+    const body = await res.json().catch(() => null) as { error?: unknown } | null;
+    if (body?.error === 'invalid_grant') {
+      throw new RetryableRefreshError('refresh token rejected. If this persists, sign in with `agyp login`.');
     }
-    throw new Error(`token refresh failed: ${res.status} ${body.slice(0, 200)}`);
+    if (res.status === 429 || res.status >= 500) throw new RetryableRefreshError(`token refresh failed (HTTP ${res.status})`);
+    throw new Error(`token refresh failed (HTTP ${res.status})`);
   }
-  const json = (await res.json()) as { access_token?: string };
-  if (!json.access_token) throw new Error('token refresh returned no access_token');
-  return json.access_token;
+  const json = (await res.json()) as { access_token?: unknown; expires_in?: unknown; refresh_token?: unknown } | null;
+  if (typeof json?.access_token !== 'string' || !json.access_token) throw new Error('token refresh returned no access_token');
+  return {
+    accessToken: json.access_token,
+    expiresIn: typeof json.expires_in === 'number' ? json.expires_in : undefined,
+    refreshToken: typeof json.refresh_token === 'string' && json.refresh_token ? json.refresh_token : undefined,
+  };
+}
+
+export async function refreshAccessToken(refreshToken: string): Promise<string> {
+  return (await exchangeToken(refreshToken)).accessToken;
+}
+
+export async function renewCredential(raw: string): Promise<string> {
+  const blob = parseBlob(raw);
+  const result = await exchangeToken(blob.token.refresh_token).catch(async (err: unknown) => {
+    if (!(err instanceof RetryableRefreshError || err instanceof TypeError)) throw err;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return exchangeToken(blob.token.refresh_token);
+  });
+  if (!result.expiresIn || !Number.isFinite(result.expiresIn) || result.expiresIn <= 0) {
+    throw new Error('token refresh returned an invalid expiry');
+  }
+  blob.token.access_token = result.accessToken;
+  blob.token.expiry = new Date(Date.now() + result.expiresIn * 1000).toISOString();
+  if (result.refreshToken) blob.token.refresh_token = result.refreshToken;
+  return JSON.stringify(blob);
 }
 
 export async function fetchEmail(accessToken: string): Promise<string> {

@@ -248,7 +248,7 @@ export function cmdStats(json: boolean, reset: boolean): void {
 
   const index = loadIndex();
   const cache = loadUsageCache();
-  const knownEmails = new Set(index.profiles.map((p) => p.email));
+  const knownEmails = new Set(index.profiles.filter((p) => !p.disabled).map((p) => p.email));
   const snapshots = Object.values(cache.snapshots).filter((s) => knownEmails.has(s.email));
 
   if (json) {

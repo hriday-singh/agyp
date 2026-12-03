@@ -72,6 +72,7 @@ export const COMMAND_ALIASES: Record<string, string> = {
 };
 
 export const ALL_COMMAND_NAMES: string[] = [
+  'enable', 'disable', 'refresh',
   'adopt', 'save', 'capture', 'claim', 'add-current',
   'login', 'add', 'signin', 'sign-in', 'auth',
   'list', 'ls', 'show', 'all',

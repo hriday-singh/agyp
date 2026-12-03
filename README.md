@@ -112,6 +112,9 @@ Recommendation: use `use` to configure your default background profile, and use 
 | `agyp adopt [label] [--label <name>]` | Save the current active `agy` sign-in as a saved profile | `save`, `capture`, `claim` |
 | `agyp login [label] [--label <name>] [-d]` | Clear active credential, launch `agy` to sign in, and capture result | `add`, `signin`, `auth` |
 | `agyp list [--json]` | List saved profiles with status indicator on the active account | `ls`, `show`, `all` |
+| `agyp disable <target>` | Keep the account saved and visible in live usage. Exclude it from selection and stats. If active, switch to the best enabled alternative, even at 0% quota. | |
+| `agyp enable <target>` | Make the account eligible again. | |
+| `agyp refresh [target]` | Renew the saved access token without opening a browser. Defaults to the active account. | |
 | `agyp use <target>` | Set a saved profile as the active account for `agy` | `switch`, `select`, `set` |
 | `agyp run [target] [-- args]` | Switch profile and launch `agy`; passes trailing arguments to `agy` | `start`, `exec`, `launch` |
 | `agyp best` / `agyp autorun` | Auto-select best profile and launch `agy` immediately | `auto-run` |
